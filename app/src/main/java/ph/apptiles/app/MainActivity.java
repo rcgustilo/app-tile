@@ -27,6 +27,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
+import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.GridLayout;
 import android.widget.ImageView;
@@ -38,10 +39,12 @@ import android.widget.Toast;
 import java.text.Collator;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -55,7 +58,7 @@ public class MainActivity extends Activity {
     static final class AppEntry {
         String label, pkg, activity, autoCategory, category;
         Drawable icon;
-        boolean overridden;
+        boolean overridden, hidden;
     }
 
     private final ExecutorService exec = Executors.newSingleThreadExecutor();
@@ -63,7 +66,8 @@ public class MainActivity extends Activity {
     private final Map<String, Integer> pageOf = new HashMap<>();
 
     private List<AppEntry> apps = new ArrayList<>();
-    private SharedPreferences prefs;
+    private SharedPreferences prefs, hiddenPrefs;
+    private TextView hiddenBtn;
     private LinearLayout content;
     private TextView subtitle;
     private String query = "";
@@ -73,6 +77,7 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle b) {
         super.onCreate(b);
         prefs = getSharedPreferences("categories", MODE_PRIVATE);
+        hiddenPrefs = getSharedPreferences("hidden", MODE_PRIVATE);
         Window w = getWindow();
         w.setStatusBarColor(BG);
         w.setNavigationBarColor(BG);
@@ -108,6 +113,25 @@ public class MainActivity extends Activity {
             }
         });
         root.addView(search, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // Add / Remove / Hidden buttons
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        actions.setPadding(0, dp(10), 0, 0);
+        TextView addBtn = chip("+ Add apps", ACCENT, BG);
+        addBtn.setOnClickListener(v -> addAppsAnywhere());
+        actions.addView(addBtn);
+        TextView removeBtn = chip("− Remove apps", TILE, TEXT);
+        removeBtn.setOnClickListener(v -> removeAppsAnywhere());
+        LinearLayout.LayoutParams gap = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        gap.leftMargin = dp(8);
+        actions.addView(removeBtn, gap);
+        hiddenBtn = chip("Removed (0)", TILE, MUTED);
+        hiddenBtn.setOnClickListener(v -> restoreHidden());
+        LinearLayout.LayoutParams gap2 = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        gap2.leftMargin = dp(8);
+        actions.addView(hiddenBtn, gap2);
+        root.addView(actions);
 
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
@@ -165,6 +189,7 @@ public class MainActivity extends Activity {
                 String saved = prefs.getString(key(e), null);
                 e.overridden = saved != null;
                 e.category = saved != null ? saved : e.autoCategory;
+                e.hidden = hiddenPrefs.getBoolean(key(e), false);
                 list.add(e);
             }
             Collator col = Collator.getInstance();
@@ -187,8 +212,10 @@ public class MainActivity extends Activity {
 
         LinkedHashMap<String, List<AppEntry>> groups = new LinkedHashMap<>();
         for (String c : Categories.ORDER) groups.put(c, new ArrayList<>());
-        int shown = 0;
+        int shown = 0, visible = 0, hiddenCount = 0;
         for (AppEntry e : apps) {
+            if (e.hidden) { hiddenCount++; continue; }
+            visible++;
             if (!query.isEmpty() && !e.label.toLowerCase(Locale.ROOT).contains(query)) continue;
             List<AppEntry> g = groups.get(e.category);
             if (g == null) g = groups.get(Categories.OTHER);
@@ -200,12 +227,17 @@ public class MainActivity extends Activity {
         for (List<AppEntry> g : groups.values()) if (!g.isEmpty()) nonEmpty++;
         if (!loading || !apps.isEmpty()) {
             subtitle.setText(query.isEmpty()
-                    ? apps.size() + " apps in " + nonEmpty + " categories · long-press an app to move it"
+                    ? visible + " apps in " + nonEmpty + " categories · long-press an app for options"
                     : shown + " match" + (shown == 1 ? "" : "es"));
         }
 
+        if (hiddenBtn != null) {
+            hiddenBtn.setText("Removed (" + hiddenCount + ")");
+            hiddenBtn.setVisibility(hiddenCount > 0 ? View.VISIBLE : View.GONE);
+        }
+
         if (shown == 0 && !apps.isEmpty()) {
-            TextView none = text("No apps match \"" + query + "\"", 15, MUTED, false);
+            TextView none = text(query.isEmpty() ? "No apps shown. Tap + Add apps." : "No apps match \"" + query + "\"", 15, MUTED, false);
             none.setPadding(0, dp(30), 0, 0);
             content.addView(none);
             return;
@@ -245,6 +277,15 @@ public class MainActivity extends Activity {
         head.addView(count);
         View spacer = new View(this);
         head.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
+        TextView plus = pager("+");
+        plus.setTextColor(ACCENT);
+        plus.setContentDescription("Add apps to " + name);
+        plus.setOnClickListener(v -> addAppsTo(name));
+        head.addView(plus);
+        TextView minus = pager("−");
+        minus.setContentDescription("Remove apps from " + name);
+        minus.setOnClickListener(v -> removeAppsFrom(name));
+        head.addView(minus);
         card.addView(head);
 
         SwipeGrid grid = new SwipeGrid(this);
@@ -336,6 +377,8 @@ public class MainActivity extends Activity {
         List<String> items = new ArrayList<>();
         items.add("Move to another category");
         if (e.overridden) items.add("Reset to automatic (" + e.autoCategory + ")");
+        items.add("Remove from App Tiles");
+        items.add("Uninstall app");
         items.add("App info");
         new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                 .setTitle(e.label + " · " + e.category)
@@ -343,6 +386,8 @@ public class MainActivity extends Activity {
                     String choice = items.get(which);
                     if (choice.startsWith("Move")) pickCategory(e);
                     else if (choice.startsWith("Reset")) setCategory(e, null);
+                    else if (choice.startsWith("Remove")) { setHidden(java.util.Collections.singletonList(e), true); }
+                    else if (choice.startsWith("Uninstall")) uninstall(e);
                     else openAppInfo(e);
                 })
                 .show();
@@ -377,6 +422,168 @@ public class MainActivity extends Activity {
         Toast.makeText(this, e.label + " → " + e.category, Toast.LENGTH_SHORT).show();
     }
 
+    // ---------------------------------------------------------------- add / remove
+
+    /** "+ Add apps": choose a category (empty ones included), then the apps to put in it. */
+    private void addAppsAnywhere() {
+        if (apps.isEmpty()) return;
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("Add apps to which category?")
+                .setItems(Categories.ORDER, (d, which) -> addAppsTo(Categories.ORDER[which]))
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    /** Pick any app not already shown in this category (removed apps included) and put it here. */
+    private void addAppsTo(String cat) {
+        List<AppEntry> cands = new ArrayList<>();
+        for (AppEntry e : apps) if (e.hidden || !cat.equals(e.category)) cands.add(e);
+        pickApps("Add to " + cat, cands, "Add", true, chosen -> {
+            SharedPreferences.Editor ed = prefs.edit();
+            SharedPreferences.Editor hd = hiddenPrefs.edit();
+            for (AppEntry e : chosen) {
+                if (cat.equals(e.autoCategory)) { ed.remove(key(e)); e.overridden = false; }
+                else { ed.putString(key(e), cat); e.overridden = true; }
+                e.category = cat;
+                e.hidden = false;
+                hd.remove(key(e));
+            }
+            ed.apply();
+            hd.apply();
+            pageOf.remove(cat);
+            render();
+            toast(chosen.size() + (chosen.size() == 1 ? " app" : " apps") + " added to " + cat);
+        });
+    }
+
+    /** "− Remove apps": pick from every app currently shown. */
+    private void removeAppsAnywhere() {
+        List<AppEntry> cands = new ArrayList<>();
+        for (AppEntry e : apps) if (!e.hidden) cands.add(e);
+        pickApps("Remove from App Tiles", cands, "Remove", true, chosen -> setHidden(chosen, true));
+    }
+
+    private void removeAppsFrom(String cat) {
+        List<AppEntry> cands = new ArrayList<>();
+        for (AppEntry e : apps) if (!e.hidden && cat.equals(e.category)) cands.add(e);
+        pickApps("Remove from " + cat, cands, "Remove", false, chosen -> setHidden(chosen, true));
+    }
+
+    /** "Removed (n)": bring removed apps back to their category. */
+    private void restoreHidden() {
+        List<AppEntry> cands = new ArrayList<>();
+        for (AppEntry e : apps) if (e.hidden) cands.add(e);
+        pickApps("Bring back removed apps", cands, "Restore", true, chosen -> setHidden(chosen, false));
+    }
+
+    /** Removing only hides the app from App Tiles; it stays installed on the phone. */
+    private void setHidden(List<AppEntry> list, boolean hide) {
+        if (list.isEmpty()) return;
+        SharedPreferences.Editor hd = hiddenPrefs.edit();
+        for (AppEntry e : list) {
+            e.hidden = hide;
+            if (hide) hd.putBoolean(key(e), true); else hd.remove(key(e));
+        }
+        hd.apply();
+        render();
+        String what = list.size() == 1 ? list.get(0).label : list.size() + " apps";
+        toast(hide ? what + " removed from App Tiles (still installed)" : what + " restored");
+    }
+
+    private void uninstall(AppEntry e) {
+        try {
+            startActivity(new Intent(Intent.ACTION_DELETE, Uri.parse("package:" + e.pkg)));
+        } catch (Exception ex) {
+            toast("Can't uninstall " + e.label);
+        }
+    }
+
+    interface OnPicked { void picked(List<AppEntry> chosen); }
+
+    /** A searchable checklist of apps. */
+    private void pickApps(String title, List<AppEntry> cands, String action, boolean showCategory, OnPicked cb) {
+        if (cands.isEmpty()) { toast("No apps to choose from"); return; }
+        Set<AppEntry> chosen = new HashSet<>();
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(16), dp(8), dp(16), 0);
+
+        EditText find = new EditText(this);
+        find.setHint("Search");
+        find.setSingleLine(true);
+        find.setInputType(InputType.TYPE_CLASS_TEXT);
+        box.addView(find);
+
+        LinearLayout rows = new LinearLayout(this);
+        rows.setOrientation(LinearLayout.VERTICAL);
+        ScrollView sv = new ScrollView(this);
+        sv.addView(rows);
+        box.addView(sv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(380)));
+
+        List<View> rowViews = new ArrayList<>();
+        for (AppEntry e : cands) {
+            LinearLayout r = new LinearLayout(this);
+            r.setOrientation(LinearLayout.HORIZONTAL);
+            r.setGravity(Gravity.CENTER_VERTICAL);
+            r.setPadding(0, dp(6), 0, dp(6));
+            ImageView ic = new ImageView(this);
+            ic.setImageDrawable(e.icon);
+            r.addView(ic, new LinearLayout.LayoutParams(dp(32), dp(32)));
+            LinearLayout txt = new LinearLayout(this);
+            txt.setOrientation(LinearLayout.VERTICAL);
+            txt.setPadding(dp(12), 0, dp(8), 0);
+            TextView name = new TextView(this);
+            name.setText(e.label);
+            name.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+            name.setSingleLine(true);
+            name.setEllipsize(TextUtils.TruncateAt.END);
+            txt.addView(name);
+            if (showCategory) {
+                TextView sub = new TextView(this);
+                sub.setText(e.hidden ? "Removed" : e.category);
+                sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+                sub.setAlpha(0.6f);
+                txt.addView(sub);
+            }
+            r.addView(txt, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            CheckBox cb2 = new CheckBox(this);
+            cb2.setClickable(false);
+            cb2.setFocusable(false);
+            r.addView(cb2);
+            r.setOnClickListener(v -> {
+                boolean now = !cb2.isChecked();
+                cb2.setChecked(now);
+                if (now) chosen.add(e); else chosen.remove(e);
+            });
+            r.setTag(e.label.toLowerCase(Locale.ROOT));
+            rows.addView(r);
+            rowViews.add(r);
+        }
+        find.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int a, int c, int d) {}
+            @Override public void onTextChanged(CharSequence s, int a, int c, int d) {}
+            @Override public void afterTextChanged(Editable s) {
+                String q = s.toString().trim().toLowerCase(Locale.ROOT);
+                for (View v : rowViews) v.setVisibility(q.isEmpty() || ((String) v.getTag()).contains(q) ? View.VISIBLE : View.GONE);
+            }
+        });
+
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle(title)
+                .setView(box)
+                .setPositiveButton(action, (d, w) -> {
+                    if (chosen.isEmpty()) { toast("No apps selected"); return; }
+                    List<AppEntry> out = new ArrayList<>();
+                    for (AppEntry e : cands) if (chosen.contains(e)) out.add(e);
+                    cb.picked(out);
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_SHORT).show(); }
+
     private void openAppInfo(AppEntry e) {
         try {
             startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + e.pkg)));
@@ -386,6 +593,13 @@ public class MainActivity extends Activity {
     }
 
     // ---------------------------------------------------------------- helpers
+
+    private TextView chip(String s, int bg, int fg) {
+        TextView v = text(s, 13, fg, true);
+        v.setPadding(dp(14), dp(8), dp(14), dp(8));
+        v.setBackground(rounded(bg, dp(18)));
+        return v;
+    }
 
     private TextView pager(String s) {
         TextView v = text(s, 22, TEXT, true);
